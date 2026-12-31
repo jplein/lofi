@@ -19,7 +19,7 @@ What it can do:
 
 - Launch applications
 - Window management and navigation:
-    - Switch focus to an open window (Linux only)
+    - Switch focus to an open window
     - Switch to another workspace (Linux only)
     - Move a window to another workspace (Linux only)
     - Summon a window to the right of the current window (Niri only)
@@ -43,6 +43,11 @@ Niri also gets one `Summon window: <title>` row per other open window: it
 brings that window into the column directly right of the current window and
 focuses it. See
 [app/linux/README.md](app/linux/README.md#summon-window-under-niri).
+
+On macOS the window rows cover every Space and every display, and picking one
+switches Space when it has to. Like the window-action rows they need the
+Accessibility permission, which LoFi asks for on the first summon. See
+[app/macos/README.md](app/macos/README.md#window-switcher).
 
 ## System requirements: Linux
 

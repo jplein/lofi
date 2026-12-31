@@ -150,15 +150,17 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     private let mruStore: MruStore?
     /// Macos-side companion data for Window entries, keyed by the
     /// same `CGWindowID` we pushed into Rust. Used at two points:
-    /// `launchRow` reads `pid` + `title` to activate the window;
-    /// `tableView(_:viewFor:row:)` reads `appName` to render the
-    /// Window-row label as `"Title — App"`. See `AppDelegate.windowAux`
-    /// for why this lives Swift-side rather than crossing the FFI.
+    /// `launchRow` reads `pid` to focus the window;
+    /// `tableView(_:viewFor:row:)` reads `appLabel` to render the
+    /// Window-row label as `"Title — App"`, or `"Title — App · Desktop 2"`
+    /// for a window on a Space that is not being shown. See
+    /// `AppDelegate.windowAux` for why this lives Swift-side rather than
+    /// crossing the FFI.
     ///
     /// **Mutable** for the same reason as `commandTarget`: the set of
     /// open windows changes between summons, so `AppDelegate.summonPanel`
     /// replaces it each time via `setWindowAux(_:)`.
-    private var windowAux: [UInt64: (pid: pid_t, title: String, appName: String)]
+    private var windowAux: [UInt64: (pid: pid_t, appLabel: String)]
     /// The window-action command target captured at the most recent
     /// summon (frontmost non-LoFi window + its work area + current
     /// frame). `nil` when there is no usable target, in which case
@@ -210,7 +212,7 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     init(
         entries: EntryList,
         mruStore: MruStore?,
-        windowAux: [UInt64: (pid: pid_t, title: String, appName: String)],
+        windowAux: [UInt64: (pid: pid_t, appLabel: String)],
         commandTarget: WindowCommands.CommandTarget?,
         savedFrameStore: SavedFrameStore,
         onDismiss: @escaping (DismissMode) -> Void
@@ -305,10 +307,10 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         let name: String = {
             guard category == "Window" else { return bareName }
             let id = entries.windowId(at: row)
-            guard let aux = windowAux[id], !aux.appName.isEmpty else {
+            guard let aux = windowAux[id], !aux.appLabel.isEmpty else {
                 return bareName
             }
-            return "\(bareName) — \(aux.appName)"
+            return "\(bareName) — \(aux.appLabel)"
         }()
         // Command and PowerCommand rows have no icon path (the Rust core
         // returns null for `get_icon` on either variant), so we render an
@@ -456,7 +458,7 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     /// `AppDelegate.summonPanel` after it has rebuilt the entry list and
     /// before `reset()` reloads the table, so labels and activation always
     /// describe the windows pushed for *this* summon.
-    func setWindowAux(_ aux: [UInt64: (pid: pid_t, title: String, appName: String)]) {
+    func setWindowAux(_ aux: [UInt64: (pid: pid_t, appLabel: String)]) {
         self.windowAux = aux
     }
 
@@ -507,17 +509,15 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     ///
     /// Bumps the MRU store *before* dispatching: the bump is a
     /// microsecond local SQLite write; the activation paths
-    /// (`NSWorkspace.openApplication`, `WindowActivation.raise`) involve IPC.
+    /// (`NSWorkspace.openApplication`, `WindowActivation.focus`) involve IPC.
     /// If we lose the race we prefer a double-bump (correctly
     /// attributed to "the user tried to activate this") over a
     /// miss-bump.
     ///
     /// Branches on the stable English category label from the FFI:
-    ///   - `"Window"` fronts the specific window by its `CGWindowID` through
-    ///     the cross-Space spike (`CrossSpaceSpike.focus`), falling back to
-    ///     the AX-only `WindowActivation.raise` (pid + title from
-    ///     `windowAux` for its AX lookup and title fallback) when the
-    ///     spike's private symbols are unavailable.
+    ///   - `"Window"` focuses the specific window by its `CGWindowID`
+    ///     (`WindowActivation.focus`, with the owning pid from `windowAux`),
+    ///     on whatever Space and display it is.
     ///   - `"Command"` runs a window-action command against the captured
     ///     `commandTarget`: geometry kinds (a non-nil
     ///     `entries.commandGeometry(at:)`) call `WindowControl.move`;
@@ -530,7 +530,9 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     /// the target's activation deactivates LoFi and `hidesOnDeactivate`
     /// drops the panel. Command and Power rows leave no new foreground
     /// app, so they dismiss with `.hideApp` and let `NSApp.hide`
-    /// return focus to the app the user came from. See `DismissMode`.
+    /// return focus to the app the user came from. A Window row whose
+    /// focus request WindowServer refused is in the second group: nobody
+    /// is coming to take the foreground. See `DismissMode`.
     private func launchRow(_ row: Int) {
         guard row >= 0, row < entries.count else { return }
         if let store = mruStore {
@@ -539,22 +541,11 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         let category = entries.category(at: row)
         if category == "Window" {
             let id = entries.windowId(at: row)
-            var raised = false
-            if let aux = windowAux[id] {
-                // SPIKE: front the window through the private SkyLight
-                // sequence, which is what can follow it to another Space or
-                // display. `focus` returns nil only when those symbols are
-                // missing, and then the AX-only raise is still better than
-                // doing nothing for a window on the current Space.
-                raised =
-                    CrossSpaceSpike.focus(windowId: CGWindowID(id), pid: aux.pid)
-                    ?? WindowActivation.raise(
-                        pid: aux.pid,
-                        windowId: CGWindowID(id),
-                        title: aux.title
-                    )
-            }
-            onDismiss(raised ? .handoff : .hideApp)
+            let focused =
+                windowAux[id].map {
+                    WindowActivation.focus(windowId: CGWindowID(id), pid: $0.pid)
+                } ?? false
+            onDismiss(focused ? .handoff : .hideApp)
         } else if category == "Command" {
             runCommand(row)
             onDismiss(.hideApp)

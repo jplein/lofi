@@ -1,124 +1,165 @@
-// Window activation via the Accessibility API.
+// Focusing the window a Window row stands for, on whatever Space and display
+// it is.
 //
-// Role while the cross-Space spike is in the tree: this is the fallback.
-// `AppListController.launchRow` tries `CrossSpaceSpike.focus` first and
-// only lands here when that file's private SkyLight symbols fail to
-// resolve. Everything below describes the AX-only path on its own terms,
-// including why it cannot reach a window on another Space or display.
+// The sequence
+// ------------
+//   1. un-minimize, if the window is in the Dock
+//   2. `SkyLight.front`: front the process through the window, then post the
+//      synthetic click that makes the window its app's key window
+//   3. `kAXRaiseAction`
 //
-// Why AX over `NSRunningApplication.activate()` alone: activating the
-// owning app brings *some* window of that app forward, but not
-// necessarily the one the user picked from the launcher. The
-// Accessibility API addresses windows directly via `AXUIElement`s.
-// The sequence is:
+// Steps 2 and 3 are the order AltTab and yabai use. LoFi never switches Space
+// itself: WindowServer does, as a consequence of step 2, when the window is
+// not on a Space being shown. `SkyLight.swift` says why the calls are private
+// and what the click is for; the README's *Window switcher* section has the
+// evidence that the sequence works and what was tried before it.
 //
-//   1. Find the matching AX window by `CGWindowID` (title fallback).
-//   2. `NSRunningApplication.activate()` — bring the owning app to
-//      the foreground so keyboard focus follows.
-//   3. `kAXRaiseAction` on the picked window — moves it to the top
-//      of its app's z-order.
-//   4. `kAXMain = true` and `kAXFocused = true` on the picked window
-//      — covers the union of AppKit-style and Gecko/Chromium-style
-//      "current window" conventions, so multi-window non-AppKit apps
-//      (Firefox in particular) surface the window we picked rather
-//      than their internally-tracked current window.
+// Why there is no fallback
+// ------------------------
+// The spike this replaced fell back on the public calls
+// (`NSRunningApplication.activate`, then AX raise, main and focused) when a
+// window had not become active 400 ms after the private sequence. That
+// fallback never ran in any of the 32 activations logged on macOS 27.3.1,
+// across two machines, so it is gone. Kept, it would be unexercised code that
+// fires on a timer; and what it does is the AX-only sequence README gotcha 14
+// describes, which raised every window of the app on every display and left
+// keyboard focus where it was. That is a worse outcome to hand someone than a
+// window that plainly did not come forward.
 //
-// Active-Space + active-display scope
-// -----------------------------------
-// The window list shown by the launcher is scoped to the active
-// Space *and* the active display (`WindowDiscovery.discover` filters
-// both), so every window we can activate is already on the user's
-// current Space and current display. That keeps activation simple:
-// no Space-switching, no cross-display focus-routing, no AX races
-// — just the precise AX raise + the per-window main/focused writes,
-// all of which the OS lets us do for a window on the same display
-// as the foreground caller (us). See the README *Out of scope*
-// section and gotchas 13-14 for the macOS limitations that drive
-// each scope choice.
+// A failure is therefore reported and not papered over. `focus` returns false
+// when WindowServer refuses the request, the caller dismisses the panel the
+// way it does for Esc, and the user is back where they started.
 //
-// AX-disabled apps
-// ----------------
-// Firefox (and some Gecko/Chromium derivatives) ship with the AX
-// runtime asleep and report zero windows from `kAXWindowsAttribute`
-// even when the app clearly has windows open. We kick it via
-// `AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface",
-// true)` before reading the windows list — the same wakeup
-// VoiceOver and Mac scripting tools use. If the list is still empty
-// after the kick, we fall back to bare `running.activate()`: the app
-// comes forward and macOS picks one of its windows. With multiple
-// windows we cannot target a specific one, but that's strictly
-// better than dropping the activation.
-//
-// Finding the AX window
-// ---------------------
-// We bridge from our captured `CGWindowID` to an `AXUIElement` by
-// exact id, via the private `_AXUIElementGetWindow` (see
-// `AXWindowFinder.match` in `WindowControl.swift`), falling back to
-// title matching only when an app's AX windows don't expose an id.
-// Id matching is what makes this robust for apps that retitle (a
-// terminal rewriting its title between gather and activation would
-// defeat title matching). The AX-window enumeration (the
-// `AXEnhancedUserInterface` kick + the `kAXWindowsAttribute` copy),
-// the id bridge, and the title-fallback matcher all live in
-// `AXWindowFinder` so `raise` and the command dispatch share one
-// implementation.
+// Why it checks its own work
+// --------------------------
+// The sequence rests on a hand-built event record whose layout Apple does not
+// publish, and macOS 27.3.1 already reports a different size for that record
+// from the one this code declares (see `recordLength` in `SkyLight.swift`).
+// When a future macOS stops honoring it, the likely symptom is not an error
+// code: every call still returns zero and the window simply is not focused.
+// So one second after each activation `focus` reads back which app is
+// frontmost and which window that app says is focused, and logs at `.error`
+// if either is not the one asked for. It changes nothing; it is there so that
+// "the switcher stopped working after an OS update" arrives with a log line
+// that says which step to look at.
 
 import AppKit
 import ApplicationServices
+import os
+
+private let log = Logger(subsystem: "dev.jplein.lofi", category: "window-switcher")
 
 enum WindowActivation {
-    /// Raise the window with the given title belonging to the process
-    /// at `pid`. Returns `true` on success, `false` if the AX call
-    /// chain fails or no AX window with the given title exists.
-    static func raise(pid: pid_t, windowId: CGWindowID, title: String) -> Bool {
-        // Shared finder: kicks `AXEnhancedUserInterface` (Firefox /
-        // Gecko / Chromium ship with the AX runtime asleep) and copies
-        // `kAXWindowsAttribute`. See `AXWindowFinder` in
-        // `WindowControl.swift`.
-        let windowsArray = AXWindowFinder.windowsForApp(pid: pid)
+    /// Past the Space-switch animation: in the logged tests a switch to
+    /// another Space had never finished 150 ms after the sequence and always
+    /// had by 400 ms.
+    private static let checkDelay: TimeInterval = 1.0
+    /// Bumped by every `focus` and every summon, so that the check for an
+    /// earlier activation stands down when the user has since done something
+    /// that moves focus on purpose. Main thread only.
+    private static var generation = 0
 
-        // Fast path: AX list is empty (Firefox without AX, sandboxed
-        // app, etc.). We can't target a specific window — but we can
-        // still bring the owning app forward, which is strictly
-        // better than dropping the activation.
-        if windowsArray.isEmpty {
-            guard let running = NSRunningApplication(processIdentifier: pid) else {
-                return false
-            }
-            return running.activate()
+    /// LoFi has been summoned: whatever is focused a moment from now is the
+    /// user's doing, so a check still pending for the last activation would
+    /// have nothing to say. Main thread only.
+    static func summoned() {
+        generation += 1
+    }
+
+    /// Focus the window `windowId` of the app at `pid`. Returns whether
+    /// WindowServer accepted the request to front it, which is what tells
+    /// the caller whether another app is about to take the foreground.
+    ///
+    /// Main thread only. The AX calls here are synchronous messages to the
+    /// target app, so an app that is not answering holds each for up to the
+    /// 250 ms messaging timeout. That is accepted: the three steps have only
+    /// been tested in this order with nothing in between, and a window whose
+    /// app is not answering cannot usefully be switched to anyway.
+    static func focus(windowId: CGWindowID, pid: pid_t) -> Bool {
+        let element = WindowCatalog.element(windowId: windowId, pid: pid)
+        if let element, isMinimized(element) {
+            // Fronting a minimized window leaves it in the Dock.
+            _ = AXUIElementSetAttributeValue(
+                element, kAXMinimizedAttribute as CFString, false as CFTypeRef)
         }
 
-        // Match by CGWindowID first (immune to title drift), title as a
-        // fallback. Same shared matcher the window-action commands use.
+        guard let front = SkyLight.front(pid: pid, windowId: windowId) else {
+            log.error("focus: cannot address pid \(pid, privacy: .public); it may have exited")
+            return false
+        }
+        // The catalog only lists windows it holds an element for, so a
+        // missing one means the app's entry was dropped between the summon
+        // and this call, which takes the window closing.
+        let raise = element.map { AXUIElementPerformAction($0, kAXRaiseAction as CFString) }
+        let raiseStatus = raise.map { String($0.rawValue) } ?? "no AX element"
+        let steps =
+            "wid=\(windowId) pid=\(pid) setFront=\(front.setFront) "
+            + "keyEvents=\(front.keyDown),\(front.keyUp) raise=\(raiseStatus)"
+        if front.succeeded {
+            log.info("focus: \(steps, privacy: .public)")
+        } else {
+            log.error("focus: WindowServer refused a step: \(steps, privacy: .public)")
+        }
+
+        generation += 1
+        let activation = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + checkDelay) {
+            check(windowId: windowId, pid: pid, steps: steps, activation: activation)
+        }
+        return front.setFront == 0
+    }
+
+    /// Log when the window `focus` was asked for is not the focused one.
+    ///
+    /// Stands down when LoFi has been summoned again or another window has
+    /// been picked since: either makes a different window focused on
+    /// purpose. What it cannot tell apart is a failed activation from one
+    /// that worked and was followed, inside the second, by the user moving
+    /// on; the message says so.
+    ///
+    /// LoFi itself still being the active app is not a reason to stand down.
+    /// That is what a front request WindowServer accepted and then did
+    /// nothing about looks like: after a `.handoff` dismiss LoFi stays
+    /// active until some other app takes over (`AppDelegate.dismissPanel`).
+    private static func check(windowId: CGWindowID, pid: pid_t, steps: String, activation: Int) {
+        guard activation == generation else { return }
+        let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        // Off the main thread: this is one more message to the target app,
+        // and nothing is waiting for the answer.
+        DispatchQueue.global(qos: .utility).async {
+            let focused = focusedWindowId(pid: pid)
+            // No answer from the app is not evidence either way.
+            guard frontmost != pid || (focused != nil && focused != windowId) else { return }
+            let frontmostPid = frontmost.map { String($0) } ?? "none"
+            let focusedWid = focused.map { String($0) } ?? "unknown"
+            let report =
+                "focus did not land (or focus moved on within \(Int(checkDelay)) s): "
+                + "\(steps) | frontmostPid=\(frontmostPid) appFocusedWid=\(focusedWid)"
+            log.error("\(report, privacy: .public)")
+        }
+    }
+
+    private static func isMinimized(_ element: AXUIElement) -> Bool {
+        var value: CFTypeRef?
         guard
-            let window = AXWindowFinder.match(
-                in: windowsArray,
-                windowId: windowId,
-                title: title
-            )
-        else {
-            return false
-        }
+            AXUIElementCopyAttributeValue(element, kAXMinimizedAttribute as CFString, &value)
+                == .success
+        else { return false }
+        return (value as? Bool) ?? false
+    }
 
-        // Order: activate, raise, then per-window kAXMain +
-        // kAXFocused. This is the order Hammerspoon and Rectangle
-        // use; doing it the other way round (raise then activate)
-        // makes `NSRunningApplication.activate()` restore the app's
-        // previously-focused window and silently undo the raise.
-        guard let running = NSRunningApplication(processIdentifier: pid) else {
-            return false
-        }
-        running.activate()
-        let raiseErr = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-        guard raiseErr == .success else {
-            return false
-        }
-        _ = AXUIElementSetAttributeValue(
-            window, kAXMainAttribute as CFString, true as CFTypeRef
-        )
-        _ = AXUIElementSetAttributeValue(
-            window, kAXFocusedAttribute as CFString, true as CFTypeRef
-        )
-        return true
+    /// The id of the window the app at `pid` reports as focused, or nil.
+    private static func focusedWindowId(pid: pid_t) -> CGWindowID? {
+        let app = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetMessagingTimeout(app, WindowDiscovery.messagingTimeoutSeconds)
+        var value: CFTypeRef?
+        guard
+            AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value)
+                == .success,
+            let value, CFGetTypeID(value) == AXUIElementGetTypeID()
+        else { return nil }
+        // CFTypeRef -> AXUIElement is an unchecked CoreFoundation downcast,
+        // made safe by the type-id check above.
+        return AXWindowFinder.cgWindowId(of: value as! AXUIElement)
     }
 }

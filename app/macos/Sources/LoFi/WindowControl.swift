@@ -44,8 +44,7 @@
 //
 // The AX window is found by `pid` + exact `CGWindowID` (via the private
 // `_AXUIElementGetWindow` bridge below), falling back to `titleMatches`
-// only when an app's AX windows don't expose an id. See `AXWindowFinder`
-// and `WindowActivation`.
+// only when an app's AX windows don't expose an id. See `AXWindowFinder`.
 
 import AppKit
 import ApplicationServices
@@ -84,16 +83,17 @@ private let axUIElementGetWindow: AXUIElementGetWindowFunc? = {
 /// named purely so the toggle's intent reads clearly.
 private let kMaximizeFillTolerance: CGFloat = 2
 
-/// Shared AX-window lookup used by both `WindowActivation` (raise) and
-/// `WindowControl` (move/resize/state). Centralizes the two brittle bits
-/// every AX caller needs: waking a sleeping AX runtime
-/// (`AXEnhancedUserInterface`) before reading the window list, and the
-/// title matcher that bridges a CGWindow title to an `AXUIElement`.
+/// Shared AX-window lookup. `WindowControl` (move/resize/state) finds the
+/// command target's window through it; `WindowDiscovery` and the window
+/// switcher (`WindowCatalog`, `WindowActivation`) use its id bridge and its
+/// wake-up. Centralizes the brittle bits every AX caller needs:
+/// waking a sleeping AX runtime (`AXEnhancedUserInterface`) before reading
+/// the window list, bridging an `AXUIElement` to a `CGWindowID`, and the
+/// title matcher that stands in when an app's windows expose no id.
 enum AXWindowFinder {
     /// Match a CGWindow-side title (`kCGWindowName`) against an AX-side
-    /// title (`kAXTitleAttribute`). Moved here from `WindowActivation` so
-    /// both files share the one matcher — see the long rationale at the
-    /// call sites and gotcha 11 in the README.
+    /// title (`kAXTitleAttribute`). See gotcha 11 in the README for the
+    /// long rationale.
     ///
     /// Plain `==` is wrong because the two layers disagree on long-title
     /// rendering: CGWindow truncates with a Unicode ellipsis (`…`,
@@ -130,14 +130,9 @@ enum AXWindowFinder {
         // the discovery hot path; without a timeout a wedged app could block
         // a summon for the AX default (~6s). Redundant with the process-wide
         // default (`WindowDiscovery.installMessagingTimeout`) but explicit and
-        // local. Benefits `WindowActivation.raise` / command dispatch too.
+        // local. Benefits the command dispatch and `WindowCatalog.wake` too.
         _ = AXUIElementSetMessagingTimeout(app, WindowDiscovery.messagingTimeoutSeconds)
-        // Best-effort wakeup; undeclared attribute, hence the bare string.
-        _ = AXUIElementSetAttributeValue(
-            app,
-            "AXEnhancedUserInterface" as CFString,
-            true as CFTypeRef
-        )
+        wakeAccessibility(app)
         var windowsValue: CFTypeRef?
         let copyErr = AXUIElementCopyAttributeValue(
             app,
@@ -146,6 +141,19 @@ enum AXWindowFinder {
         )
         guard copyErr == .success else { return [] }
         return (windowsValue as? [AXUIElement]) ?? []
+    }
+
+    /// Set `AXEnhancedUserInterface` on an application element: the wake-up
+    /// half of `windowsForApp`, on its own for `WindowCatalog.wake`, which
+    /// reads the window list itself because it has to tell "no windows" from
+    /// "no answer". Best-effort; an undeclared attribute, hence the bare
+    /// string.
+    static func wakeAccessibility(_ app: AXUIElement) {
+        _ = AXUIElementSetAttributeValue(
+            app,
+            "AXEnhancedUserInterface" as CFString,
+            true as CFTypeRef
+        )
     }
 
     /// The `CGWindowID` backing an AX window, via the private

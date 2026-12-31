@@ -81,12 +81,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Pushed into the list controller before the panel is shown.
     private var commandTarget: WindowCommands.CommandTarget?
     // macOS-side companion data for Window entries, rebuilt by every
-    // `summonPanel` and handed to the list controller alongside
-    // `commandTarget`. Filled only by the cross-Space spike
-    // (`pushSpikeWindows`, `CrossSpaceSpike.swift`): the shipped window
-    // switcher is still disabled — see README gotchas 13-14 — so without
-    // the spike this would stay empty.
-    private var windowAux: [UInt64: (pid: pid_t, title: String, appName: String)] = [:]
+    // `summonPanel` (`pushWindows`) and handed to the list controller
+    // alongside `commandTarget`. It stays Swift-side because neither
+    // field means anything to the Rust core: `pid` is what
+    // `WindowActivation.focus` addresses the owning process by, and
+    // `appLabel` is display text that must not be searchable (see
+    // `pushWindows`).
+    private var windowAux: [UInt64: (pid: pid_t, appLabel: String)] = [:]
+    // Registration token for the Space-change observer that keeps the
+    // window catalog warm. Held for the life of the process; nil when
+    // Accessibility is missing and there is no catalog to keep warm.
+    private var spaceChangeObserver: NSObjectProtocol?
     // Set once, on the first summon that finds a permission missing,
     // right before we fire the TCC prompts and bail without showing
     // the panel (so the panel doesn't bury the system dialogs). Gates
@@ -118,6 +123,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // default. The command-target discovery (`WindowDiscovery`) additionally
         // retries transient `.cannotComplete` failures — see README gotcha 33.
         WindowDiscovery.installMessagingTimeout()
+
+        // Get the window switcher's catalog current before anyone asks
+        // for it, and keep it current as Spaces change — see
+        // `WindowCatalog.warm` for what each of the two buys. The
+        // Accessibility state is fixed for the life of the process
+        // (README gotcha 10), so checking it once here is enough.
+        if Permissions.accessibility() {
+            WindowCatalog.warm()
+            spaceChangeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { _ in WindowCatalog.warm() }
+        }
 
         // Open the persistent MRU store. Re-applied on every summon
         // (`applyMru` is cheap — just sorts the in-memory entries
@@ -228,6 +247,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        // Start reading the open windows before anything else. The reads
+        // are messages to other apps and run off the main thread, so
+        // everything this function does between here and `pushWindows` is
+        // time the window list does not cost — see `WindowCatalog`. Behind
+        // the Accessibility gate because the titles come from AX, and
+        // before `NSApp.activate` so that the front-to-back order the rows
+        // take is the user's, not one with LoFi in it.
+        let windowRefresh = canSeeWindows ? WindowCatalog.beginRefresh() : nil
+
         // Reset state from the previous summon.
         entries.clear()
         commandTarget = nil
@@ -272,11 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if canSeeWindows {
             pushCommands()
-            // SPIKE: one row per window on every Space and display. Runs
-            // here, before `NSApp.activate`, for the same reason the
-            // command target is gathered here — and behind the same
-            // Accessibility gate, since the titles come from AX.
-            pushSpikeWindows()
+            pushWindows(windowRefresh)
         }
 
         // Power commands (Lock / Log Out / Sleep / Restart / Shutdown)
@@ -302,8 +326,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         listController?.reset()
 
         // Invalidate any pending handoff check from the previous dismiss
-        // (see `dismissPanel`): we're about to be active on purpose.
+        // (see `dismissPanel`): we're about to be active on purpose. The
+        // same goes for the window switcher's check on its last activation.
         dismissGeneration += 1
+        WindowActivation.summoned()
 
         // `LSUIElement=YES` keeps LoFi out of the Dock; `activate`
         // is what brings it forward each summon. We always ignore
@@ -460,23 +486,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         commandTarget = target
     }
 
-    /// SPIKE (see `CrossSpaceSpike.swift`): push one Window row per window
-    /// the spike can find, on any Space or display, and record the
-    /// Swift-side companion data the row label and activation need.
+    /// Push one Window row per open window, on any Space or display, and
+    /// record the Swift-side companion data the row label and activation
+    /// need. `refresh` is nil when the switcher is unavailable on this
+    /// macOS, and then there are simply no Window rows.
     ///
     /// The Rust entry gets the bare app name, because that is what the
     /// matcher searches. The *label* additionally carries the Space
-    /// ("Safari · Desktop 2") for windows that are not on a shown Space, so
-    /// whoever is running the test can tell which rows exercise a Space
-    /// switch. `workspace` stays 0: macOS Spaces are not the Mutter-style
+    /// ("Safari · Desktop 2") for a window that is not on a Space being
+    /// shown, so the user can tell that picking it will switch Space. It
+    /// is kept out of the searchable text on purpose: typing "desktop"
+    /// should not match every window that happens to be elsewhere.
+    /// `workspace` stays 0: macOS Spaces are not the Mutter-style
     /// workspaces that field models (see `DiscoveredWindow.workspace`).
-    private func pushSpikeWindows() {
-        for window in CrossSpaceSpike.discover() {
-            let shownApp =
+    private func pushWindows(_ refresh: WindowCatalog.Refresh?) {
+        guard let refresh else { return }
+        for window in refresh.windows() {
+            let appLabel =
                 window.spaceLabel.map { "\(window.appName) · \($0)" } ?? window.appName
-            windowAux[UInt64(window.id)] = (
-                pid: window.pid, title: window.title, appName: shownApp
-            )
+            windowAux[UInt64(window.id)] = (pid: window.pid, appLabel: appLabel)
             _ = entries.pushWindow(
                 id: UInt64(window.id),
                 title: window.title,
