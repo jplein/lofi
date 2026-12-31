@@ -143,6 +143,9 @@ enum CrossSpaceSpike {
     /// The latest read-back of each in-flight activation that was not
     /// overtaken by a new summon. The `RESULT` line is judged on this.
     private static var lastCleanReadBack: [Int: ReadBack] = [:]
+    /// Activations for which `verify` had to run `publicActivation`, so the
+    /// `RESULT` line can say the private sequence did not do it alone.
+    private static var fellBack: Set<Int> = []
 
     private struct ReadBack {
         let delayMs: Int
@@ -156,9 +159,22 @@ enum CrossSpaceSpike {
     /// `kCPSUserGenerated`: front the process as if the user had asked for
     /// this window, which is what makes WindowServer honor the window id.
     private static let userGenerated: UInt32 = 0x200
-    /// The event-record size the hand-built record in `postKeyWindowEvents`
-    /// assumes. macOS 27.0.1 reports this same value.
-    private static let classicRecordLength: UInt32 = 0xf8
+    /// The length `postKeyWindowEvents` declares in its hand-built record.
+    /// AltTab and yabai hard-code this same value on every macOS version;
+    /// macOS 27.0.1 also reports it from `SLSEventRecordLength`.
+    private static let recordLength: UInt32 = 0xf8
+    /// Bytes allocated for that record, all zero past the declared length.
+    /// WindowServer can read beyond the length it is told (AltTab pads to
+    /// 0x100 for that reason, citing macOS 14.7.4 and later), and a Swift
+    /// array of exactly 0xf8 bytes would hand it whatever follows on the
+    /// heap. The margin is generous because a later macOS may use a longer
+    /// record than the one declared.
+    private static let recordCapacity = 0x400
+    /// Where the synthetic click in `postKeyWindowEvents` lands, in both
+    /// global and window-local coordinates: far outside any window's content,
+    /// so that it makes the window key without pressing anything in it. The
+    /// value is AltTab's.
+    private static let offContentPoint = CGPoint(x: 300_000, y: 300_000)
     /// AX element ids to try per app. AltTab's figure: high enough to reach
     /// the windows of long-lived processes, low enough to stay affordable.
     private static let remoteTokenIdLimit: UInt64 = 1000
@@ -167,6 +183,12 @@ enum CrossSpaceSpike {
     /// Delays at which `focus` reads the outcome back. The last one is past
     /// the Space-switch animation and produces the `RESULT` line.
     private static let verificationDelays: [TimeInterval] = [0.15, 0.4, 1.0]
+    /// The read-back (an index into `verificationDelays`) at which a window
+    /// that is still not active gets `publicActivation`. Not the first one:
+    /// on macOS 27.0.1 a cross-Space activation had not landed at +150 ms but
+    /// always had at +400 ms, so falling back any sooner would take the credit
+    /// for activations the private sequence was about to complete.
+    private static let fallbackStep = 1
 
     // MARK: - Discovery
 
@@ -339,7 +361,7 @@ enum CrossSpaceSpike {
         // Which of the app's windows had focus going in. For the gotcha 14
         // case this is the sibling on the other display, and the read-backs
         // show whether focus actually left it.
-        let focusedBefore = focusedWindowId(pid: pid)
+        let focusedBefore = appWindowId(pid: pid, kAXFocusedWindowAttribute)
         activationCount += 1
         let activation = activationCount
         let summon = summonCount
@@ -371,12 +393,11 @@ enum CrossSpaceSpike {
         log.notice("\(report, privacy: .public)")
 
         for (step, delay) in verificationDelays.enumerated() {
-            let isLast = step == verificationDelays.count - 1
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 verify(
                     windowId: windowId, pid: pid, targetSpace: targetSpace,
                     wasOnCurrentSpace: wasOnCurrentSpace, activation: activation,
-                    summon: summon, delay: delay, isLast: isLast)
+                    summon: summon, step: step)
             }
         }
         return frontStatus == 0
@@ -392,11 +413,18 @@ enum CrossSpaceSpike {
     /// read-back cut short that way can still confirm success, but it cannot
     /// prove failure — the Space-switch animation may simply not have
     /// finished — so anything short of a pass is reported as `INCONCLUSIVE`.
+    ///
+    /// At `fallbackStep` a window that is on a shown Space but is still not
+    /// the focused window of the frontmost app gets `publicActivation`, and a
+    /// pass after that is reported as `PASS-BY-FALLBACK`. See that function
+    /// for why a spike of the private route carries a public fallback.
     private static func verify(
         windowId: CGWindowID, pid: pid_t, targetSpace: UInt64?, wasOnCurrentSpace: Bool,
-        activation: Int, summon: Int, delay: TimeInterval, isLast: Bool
+        activation: Int, summon: Int, step: Int
     ) {
         guard let cid = SPI.mainConnectionID?() else { return }
+        let delay = verificationDelays[step]
+        let isLast = step == verificationDelays.count - 1
 
         var lateRaise = ""
         if awaitingRaise.contains(windowId) {
@@ -419,26 +447,43 @@ enum CrossSpaceSpike {
         let current = spaceTree(cid)?.current ?? []
         let spaceIsCurrent = targetSpace.map { current.contains($0) } ?? true
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
-        let focused = focusedWindowId(pid: pid)
+        let focused = appWindowId(pid: pid, kAXFocusedWindowAttribute)
         let delayMs = Int(delay * 1000)
         let resummoned = summonCount != summon
-        if !resummoned {
-            lastCleanReadBack[activation] = ReadBack(
-                delayMs: delayMs, spaceIsCurrent: spaceIsCurrent, appFrontmost: frontPid == pid,
-                windowFocused: focused == windowId)
-        }
+        let readBack = ReadBack(
+            delayMs: delayMs, spaceIsCurrent: spaceIsCurrent, appFrontmost: frontPid == pid,
+            windowFocused: focused == windowId)
+        if !resummoned { lastCleanReadBack[activation] = readBack }
+        // `lofiActive`, `topWid` and `appMainWid` are here to take apart the
+        // failure reported on macOS 27.3.1, "the window comes to the front but
+        // is not made active". That sentence fits three different states: the
+        // target app never became the active app (LoFi or the previous app
+        // still is), the app is active but another of its windows is key, or
+        // the window is main but not key. Each needs a different fix, and
+        // these fields tell them apart.
         let state =
             "verify +\(delayMs)ms: wid=\(windowId) targetSpaceIsCurrent=\(spaceIsCurrent) "
             + "activeSpace=\(SPI.getActiveSpace?(cid) ?? 0) frontmostPid=\(frontPid) "
-            + "appFocusedWid=\(focused.map(String.init) ?? "none")\(lateRaise)"
+            + "lofiActive=\(NSApp.isActive) topWid=\(describe(id: topWindowId())) "
+            + "appMainWid=\(describe(id: appWindowId(pid: pid, kAXMainWindowAttribute))) "
+            + "appFocusedWid=\(describe(id: focused))\(lateRaise)"
             + (resummoned ? " [LoFi summoned again; not counted]" : "")
         log.notice("\(state, privacy: .public)")
 
+        if step == fallbackStep && !resummoned && spaceIsCurrent && !readBack.passed {
+            fellBack.insert(activation)
+            let fallback =
+                "fallback: wid=\(windowId) is on a shown Space but not active at +\(delayMs)ms; "
+                + "public activation: \(publicActivation(windowId: windowId, pid: pid))"
+            log.notice("\(fallback, privacy: .public)")
+        }
+
         guard isLast else { return }
         let judged = lastCleanReadBack.removeValue(forKey: activation)
+        let usedFallback = fellBack.remove(activation) != nil
         let verdict: String
         if judged?.passed == true {
-            verdict = "PASS"
+            verdict = usedFallback ? "PASS-BY-FALLBACK" : "PASS"
         } else if judged != nil && !resummoned {
             verdict = "FAIL"
         } else {
@@ -446,6 +491,7 @@ enum CrossSpaceSpike {
         }
         let basis =
             (judged.map { "judged at +\($0.delayMs)ms" } ?? "no clean read-back")
+            + (usedFallback ? "; the private sequence alone had not made it active" : "")
             + (resummoned ? "; LoFi was summoned again before the final one" : "")
         let spaceVerdict =
             wasOnCurrentSpace
@@ -458,37 +504,104 @@ enum CrossSpaceSpike {
         log.notice("\(result, privacy: .public)")
     }
 
-    /// Post the synthetic event pair that makes `windowId` its app's key
-    /// window. This is the step the earlier AX-only attempt lacked: it is
-    /// what moves keyboard focus when the app's previous key window is on a
-    /// different display (README gotcha 14).
+    /// The public-API activation: `NSRunningApplication.activate`, then AX
+    /// raise, main and focused on the window. `verify` runs it once, when the
+    /// private sequence has left the window on a shown Space without making
+    /// it the focused window of the frontmost app.
     ///
-    /// The record is hand-built to the layout Hammerspoon, yabai and AltTab
-    /// share: length at 0x04, event type at 0x08 (1 then 2), 0xff across
-    /// 0x20..<0x30, 0x10 at 0x3a, the window id at 0x3c. That layout is only
-    /// valid for a 0xf8-byte record, so the size this OS reports is checked
-    /// first. A mismatch means the layout has changed and the bytes would be
-    /// misread, so nothing is posted. Returns a description for the log.
+    /// A spike of the private route carries this because of how it has to be
+    /// tested. The private sequence made every window active on macOS 27.0.1
+    /// and none on a second machine running 27.3.1, a machine whose log is
+    /// not readable from where the code is written, and where every rebuild
+    /// costs a fresh Accessibility grant. So one build has to both report why
+    /// the private sequence fell short (the `verify` line before this runs)
+    /// and show whether the public calls can finish the job from that state
+    /// (the `verify` line after), instead of spending a rebuild on each
+    /// question. Returns the calls' results for the log.
+    ///
+    /// Unlike `WindowActivation.raise` this uses the cached element, which
+    /// exists for windows `kAXWindowsAttribute` does not list.
+    private static func publicActivation(windowId: CGWindowID, pid: pid_t) -> String {
+        let activated = NSRunningApplication(processIdentifier: pid)?.activate() ?? false
+        let element =
+            elements[windowId]
+            ?? publicWindows(pid: pid).first { AXWindowFinder.cgWindowId(of: $0) == windowId }
+        guard let element else { return "activate=\(activated), no AX element for the window" }
+        let raise = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
+        let main = AXUIElementSetAttributeValue(
+            element, kAXMainAttribute as CFString, true as CFTypeRef)
+        let focused = AXUIElementSetAttributeValue(
+            element, kAXFocusedAttribute as CFString, true as CFTypeRef)
+        return "activate=\(activated) raise=\(raise.rawValue) main=\(main.rawValue) "
+            + "focused=\(focused.rawValue)"
+    }
+
+    /// Post the synthetic click (mouse down, then up) that makes `windowId`
+    /// its app's key window. This is the step the earlier AX-only attempt
+    /// lacked: it is what moves keyboard focus when the app's previous key
+    /// window is on a different display (README gotcha 14).
+    ///
+    /// The record is hand-built to the layout AltTab ships today
+    /// (`WindowFocusEvent.swift` in lwouis/alt-tab-macos): length at 0x04,
+    /// event type at 0x08 (1 then 2), the click's global location at 0x10 and
+    /// its window-local location at 0x20, 0x10 at 0x3a, the window id at 0x3c.
+    ///
+    /// The first version of this spike differed from that in three ways, and
+    /// each is a candidate for why it raised windows on macOS 27.3.1 without
+    /// making them active:
+    ///
+    /// - It filled 0x20..<0x30 with 0xff, the older layout AltTab and yabai
+    ///   once shared. The receiving app reads that as a click at (NaN, NaN).
+    ///   Both projects have since moved to finite coordinates outside the
+    ///   window, because apps act on the garbage: Chrome "app" windows closed
+    ///   when focused this way (yabai issue 2816), and Telegram was reported
+    ///   to crash on macOS 27.2. Finite coordinates are right whether or not
+    ///   they explain 27.3.1.
+    /// - It posted nothing unless `SLSEventRecordLength` reported 0xf8. That
+    ///   was this spike's own caution; neither project checks. They declare
+    ///   0xf8 on every macOS version, AltTab is in use on 27.3, and skipping
+    ///   the post produces exactly the reported symptom. So the record is now
+    ///   always posted, and a differing reported length is only logged.
+    /// - Its buffer was exactly 0xf8 bytes. See `recordCapacity`.
+    ///
+    /// Returns the two status codes for the log.
     private static func postKeyWindowEvents(
         _ psn: inout ProcessSerialNumber, _ windowId: CGWindowID
     ) -> String {
         guard let post = SPI.postEventRecord else { return "unavailable" }
-        let length = SPI.eventRecordLength?() ?? classicRecordLength
-        guard length == classicRecordLength else {
-            return "skipped (event record is \(length) bytes, layout unknown)"
+        var record = keyWindowRecord(for: windowId)
+        var lengthNote = ""
+        if let reported = SPI.eventRecordLength?(), reported != recordLength {
+            lengthNote = " (this OS reports a \(reported)-byte record)"
+            // Logged before the post, not only in the `focus:` line after it,
+            // so that the mismatch is on record even if the post never
+            // returns: one third-party project says SkyLight aborts a caller
+            // that passes a record of the wrong length.
+            let warning =
+                "focus: posting a \(recordLength)-byte key-window record on an OS that reports "
+                + "\(reported) bytes"
+            log.notice("\(warning, privacy: .public)")
         }
-        var record = [UInt8](repeating: 0, count: Int(classicRecordLength))
-        record[0x04] = 0xf8
-        record[0x3a] = 0x10
-        withUnsafeBytes(of: windowId) { bytes in
-            for offset in 0..<4 { record[0x3c + offset] = bytes[offset] }
-        }
-        for offset in 0x20..<0x30 { record[offset] = 0xff }
         record[0x08] = 0x01
         let down = post(&psn, &record)
         record[0x08] = 0x02
         let up = post(&psn, &record)
-        return "\(down),\(up)"
+        return "\(down),\(up)\(lengthNote)"
+    }
+
+    /// The record `postKeyWindowEvents` sends, with the event type at 0x08
+    /// left for the caller to set. Separate from the posting so the bytes can
+    /// be checked without sending anything to another app.
+    private static func keyWindowRecord(for windowId: CGWindowID) -> [UInt8] {
+        var record = [UInt8](repeating: 0, count: recordCapacity)
+        record.withUnsafeMutableBytes { bytes in
+            bytes.storeBytes(of: recordLength, toByteOffset: 0x04, as: UInt32.self)
+            bytes.storeBytes(of: offContentPoint, toByteOffset: 0x10, as: CGPoint.self)
+            bytes.storeBytes(of: offContentPoint, toByteOffset: 0x20, as: CGPoint.self)
+            bytes.storeBytes(of: windowId, toByteOffset: 0x3c, as: CGWindowID.self)
+        }
+        record[0x3a] = 0x10
+        return record
     }
 
     // MARK: - SkyLight helpers
@@ -680,14 +793,14 @@ enum CrossSpaceSpike {
         return (value as? Bool) ?? false
     }
 
-    /// The window id the app at `pid` reports as focused, or nil.
-    private static func focusedWindowId(pid: pid_t) -> CGWindowID? {
+    /// The id of the window the app at `pid` reports under `attribute`
+    /// (`kAXFocusedWindowAttribute` or `kAXMainWindowAttribute`), or nil.
+    private static func appWindowId(pid: pid_t, _ attribute: String) -> CGWindowID? {
         let app = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(app, WindowDiscovery.messagingTimeoutSeconds)
         var value: CFTypeRef?
-        guard
-            AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value)
-                == .success, let value
+        guard AXUIElementCopyAttributeValue(app, attribute as CFString, &value) == .success,
+            let value
         else { return nil }
         // CFTypeRef -> AXUIElement is an unchecked CoreFoundation downcast;
         // same pattern as `WindowDiscovery.attemptFrontmostNonLoFi`.
@@ -705,5 +818,27 @@ enum CrossSpaceSpike {
     private static func describe(window id: CGWindowID?) -> String {
         guard let id else { return "none" }
         return "\(id) on \(describe(spaceOfWindow[id]))"
+    }
+
+    private static func describe(id: CGWindowID?) -> String {
+        id.map(String.init) ?? "none"
+    }
+
+    /// The frontmost ordinary window on screen, by the window server's own
+    /// front-to-back order. This is "did it come to the front" measured
+    /// rather than observed, and it needs no grant.
+    private static func topWindowId() -> CGWindowID? {
+        let onScreen: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        let list = (CGWindowListCopyWindowInfo(onScreen, kCGNullWindowID) as? [[String: Any]]) ?? []
+        for entry in list where (entry[kCGWindowLayer as String] as? Int) == 0 {
+            // Same filter as the placeholder rows: skip the invisible helper
+            // surfaces some apps keep on screen at layer 0.
+            let bounds = (entry[kCGWindowBounds as String] as? [String: CGFloat]) ?? [:]
+            let alpha = (entry[kCGWindowAlpha as String] as? Double) ?? 0
+            guard (bounds["Width"] ?? 0) >= 200, (bounds["Height"] ?? 0) >= 100, alpha > 0
+            else { continue }
+            return entry[kCGWindowNumber as String] as? CGWindowID
+        }
+        return nil
     }
 }
