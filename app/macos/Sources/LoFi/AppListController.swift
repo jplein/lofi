@@ -150,10 +150,14 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     private let mruStore: MruStore?
     /// Macos-side companion data for Window entries, keyed by the
     /// same `CGWindowID` we pushed into Rust. Used at two points:
-    /// `WindowActivation.raise(pid:title:)` reads `pid` + `title`;
+    /// `launchRow` reads `pid` + `title` to activate the window;
     /// `tableView(_:viewFor:row:)` reads `appName` to render the
     /// Window-row label as `"Title — App"`. See `AppDelegate.windowAux`
     /// for why this lives Swift-side rather than crossing the FFI.
+    ///
+    /// **Mutable** for the same reason as `commandTarget`: the set of
+    /// open windows changes between summons, so `AppDelegate.summonPanel`
+    /// replaces it each time via `setWindowAux(_:)`.
     private var windowAux: [UInt64: (pid: pid_t, title: String, appName: String)]
     /// The window-action command target captured at the most recent
     /// summon (frontmost non-LoFi window + its work area + current
@@ -448,6 +452,14 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         self.commandTarget = target
     }
 
+    /// Replace the Window-row companion data. Called by
+    /// `AppDelegate.summonPanel` after it has rebuilt the entry list and
+    /// before `reset()` reloads the table, so labels and activation always
+    /// describe the windows pushed for *this* summon.
+    func setWindowAux(_ aux: [UInt64: (pid: pid_t, title: String, appName: String)]) {
+        self.windowAux = aux
+    }
+
     /// Re-prepare the list for a fresh summon: empty the search input,
     /// reset the filter on the underlying Rust list, reload the table,
     /// and select row 0 so Enter immediately fires the top match.
@@ -501,9 +513,11 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     /// miss-bump.
     ///
     /// Branches on the stable English category label from the FFI:
-    ///   - `"Window"` routes through AX (raise the specific window by its
-    ///     `CGWindowID`, with pid + title from `windowAux` for the AX lookup
-    ///     and its title fallback).
+    ///   - `"Window"` fronts the specific window by its `CGWindowID` through
+    ///     the cross-Space spike (`CrossSpaceSpike.focus`), falling back to
+    ///     the AX-only `WindowActivation.raise` (pid + title from
+    ///     `windowAux` for its AX lookup and title fallback) when the
+    ///     spike's private symbols are unavailable.
     ///   - `"Command"` runs a window-action command against the captured
     ///     `commandTarget`: geometry kinds (a non-nil
     ///     `entries.commandGeometry(at:)`) call `WindowControl.move`;
@@ -527,11 +541,18 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
             let id = entries.windowId(at: row)
             var raised = false
             if let aux = windowAux[id] {
-                raised = WindowActivation.raise(
-                    pid: aux.pid,
-                    windowId: CGWindowID(id),
-                    title: aux.title
-                )
+                // SPIKE: front the window through the private SkyLight
+                // sequence, which is what can follow it to another Space or
+                // display. `focus` returns nil only when those symbols are
+                // missing, and then the AX-only raise is still better than
+                // doing nothing for a window on the current Space.
+                raised =
+                    CrossSpaceSpike.focus(windowId: CGWindowID(id), pid: aux.pid)
+                    ?? WindowActivation.raise(
+                        pid: aux.pid,
+                        windowId: CGWindowID(id),
+                        title: aux.title
+                    )
             }
             onDismiss(raised ? .handoff : .hideApp)
         } else if category == "Command" {

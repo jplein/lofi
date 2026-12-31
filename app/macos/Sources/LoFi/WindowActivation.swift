@@ -1,5 +1,11 @@
 // Window activation via the Accessibility API.
 //
+// Role while the cross-Space spike is in the tree: this is the fallback.
+// `AppListController.launchRow` tries `CrossSpaceSpike.focus` first and
+// only lands here when that file's private SkyLight symbols fail to
+// resolve. Everything below describes the AX-only path on its own terms,
+// including why it cannot reach a window on another Space or display.
+//
 // Why AX over `NSRunningApplication.activate()` alone: activating the
 // owning app brings *some* window of that app forward, but not
 // necessarily the one the user picked from the launcher. The

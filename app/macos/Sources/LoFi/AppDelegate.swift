@@ -80,13 +80,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // `summonPanel`. `nil` between summons / when there's no target.
     // Pushed into the list controller before the panel is shown.
     private var commandTarget: WindowCommands.CommandTarget?
-    // macOS-side companion data for Window entries (the window
-    // switcher feature is disabled — see README gotchas 13-14 — so
-    // this stays empty; the field exists because `AppListController`
-    // expects it). NOTE: unlike `commandTarget`, this is handed to the
-    // controller once at construction and never refreshed per-summon
-    // (there is no `setWindowAux`). Harmless while empty; if Window rows
-    // are ever re-enabled, refresh it each summon like `commandTarget`.
+    // macOS-side companion data for Window entries, rebuilt by every
+    // `summonPanel` and handed to the list controller alongside
+    // `commandTarget`. Filled only by the cross-Space spike
+    // (`pushSpikeWindows`, `CrossSpaceSpike.swift`): the shipped window
+    // switcher is still disabled — see README gotchas 13-14 — so without
+    // the spike this would stay empty.
     private var windowAux: [UInt64: (pid: pid_t, title: String, appName: String)] = [:]
     // Set once, on the first summon that finds a permission missing,
     // right before we fire the TCC prompts and bail without showing
@@ -232,6 +231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Reset state from the previous summon.
         entries.clear()
         commandTarget = nil
+        windowAux = [:]
 
         // Pick up any edit to the config file since the last summon. The
         // whole file is optional; a missing one is the defaults, silently.
@@ -272,6 +272,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if canSeeWindows {
             pushCommands()
+            // SPIKE: one row per window on every Space and display. Runs
+            // here, before `NSApp.activate`, for the same reason the
+            // command target is gathered here — and behind the same
+            // Accessibility gate, since the titles come from AX.
+            pushSpikeWindows()
         }
 
         // Power commands (Lock / Log Out / Sleep / Restart / Shutdown)
@@ -293,6 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // showed the panel first the user might briefly see the
         // *previous* summon's state.
         listController?.setCommandTarget(commandTarget)
+        listController?.setWindowAux(windowAux)
         listController?.reset()
 
         // Invalidate any pending handoff check from the previous dismiss
@@ -452,6 +458,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         commandTarget = target
+    }
+
+    /// SPIKE (see `CrossSpaceSpike.swift`): push one Window row per window
+    /// the spike can find, on any Space or display, and record the
+    /// Swift-side companion data the row label and activation need.
+    ///
+    /// The Rust entry gets the bare app name, because that is what the
+    /// matcher searches. The *label* additionally carries the Space
+    /// ("Safari · Desktop 2") for windows that are not on a shown Space, so
+    /// whoever is running the test can tell which rows exercise a Space
+    /// switch. `workspace` stays 0: macOS Spaces are not the Mutter-style
+    /// workspaces that field models (see `DiscoveredWindow.workspace`).
+    private func pushSpikeWindows() {
+        for window in CrossSpaceSpike.discover() {
+            let shownApp =
+                window.spaceLabel.map { "\(window.appName) · \($0)" } ?? window.appName
+            windowAux[UInt64(window.id)] = (
+                pid: window.pid, title: window.title, appName: shownApp
+            )
+            _ = entries.pushWindow(
+                id: UInt64(window.id),
+                title: window.title,
+                appName: window.appName,
+                icon: window.bundlePath,
+                workspace: 0,
+                appDesktopId: window.bundleId
+            )
+        }
     }
 
     /// Push one row per `PowerCommandKind`. Unlike the window-action
