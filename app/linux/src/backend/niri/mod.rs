@@ -568,7 +568,7 @@ impl Backend for NiriBackend {
             }
             CommandKind::Close => self.dispatch("close_window", Action::CloseWindow { id }),
             // The GNOME geometry kinds, `Minimize`, and the macOS-only
-            // display moves. None appears in `ALL_KINDS`, so reaching one
+            // `Maximize` and display moves. None appears in `ALL_KINDS`, so reaching one
             // would mean a gather/dispatch mismatch — log it rather than
             // failing silently.
             other => eprintln!(

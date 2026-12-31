@@ -2,7 +2,7 @@
 // `app/gnome/src/commands.rs::gather_commands`.
 //
 // The window-action commands (Center, halves, two-thirds, Standard
-// size, Minimize, Toggle maximize, Toggle fullscreen, plus Next/Previous
+// size, Minimize, Maximize, Toggle fullscreen, plus Next/Previous
 // display on multi-display setups) all act on a single *target window*:
 // the most-recently-focused user window that isn't LoFi itself. This file picks that target and captures everything the
 // activation path will need so dispatch is one AX round-trip with no
@@ -14,7 +14,7 @@
 //     bounding box by every geometry command via `compute_geometry`.
 //   - `gaps` — the user's configured gap (`Config.gaps`), captured next to
 //     the work area it insets. The geometry commands hand it to Rust's
-//     `compute_geometry_with_gaps`; toggle maximize fills `gappedWorkArea`.
+//     `compute_geometry_with_gaps`.
 //
 // WHY "frontmost non-LoFi window" (GNOME parity)
 // ----------------------------------------------
@@ -49,14 +49,6 @@ enum WindowCommands {
     /// window, captured once at gather time. Mirrors the fields GNOME's
     /// `Command` carries (target id + work area + current frame) plus the
     /// macOS-only `pid`/`title` for AX dispatch.
-    ///
-    /// `standardRect` is the StandardSize restore rectangle, single-sourced
-    /// from Rust's `compute_geometry` (so the 2/3 math isn't duplicated in
-    /// Swift). It can't be known at gather time — it depends on the pushed
-    /// `standard_size` command's computed geometry — so it is filled by
-    /// `AppDelegate` after the push, before any query. It is used ONLY as
-    /// the `toggleMaximize` fallback when no previous frame was saved for
-    /// the target window (see `WindowControl.toggleMaximize`).
     struct CommandTarget {
         let windowId: UInt64
         let pid: pid_t
@@ -69,25 +61,8 @@ enum WindowCommands {
         /// and activation can't give one command a different gap from the
         /// rows beside it. The geometry commands pass it to Rust
         /// (`EntryList.commandGeometry(at:gaps:)`), where the per-kind rules
-        /// live; `gappedWorkArea` is the one gap computation done in Swift.
+        /// live — no gap arithmetic is done in Swift.
         let gaps: Int
-        var standardRect: CGRect
-
-        /// `workArea` inset by `gaps` on all four edges — what *maximize*
-        /// fills, and what it compares the current frame against to decide
-        /// whether the window is already maximized. Computed here rather
-        /// than in Rust because `compute_geometry` has no rectangle for
-        /// `ToggleMaximize` (it is a state toggle on every platform; the
-        /// macOS implementation happens to be a resize) and a four-edge
-        /// inset is not arithmetic worth an FFI round-trip. With `gaps == 0`
-        /// this is `workArea` itself, so the default is unchanged.
-        var gappedWorkArea: CGRect {
-            let inset = CGFloat(gaps)
-            // `insetBy` returns `.null` when the inset would invert the rect;
-            // mirror Rust's rule and fall back to the ungapped area instead.
-            let gapped = workArea.insetBy(dx: inset, dy: inset)
-            return gapped.isNull || gapped.isEmpty ? workArea : gapped
-        }
     }
 
     /// Pick the command target (frontmost non-LoFi window) and capture its
@@ -95,10 +70,6 @@ enum WindowCommands {
     /// when there's no usable target (no foreground non-LoFi window, no AX
     /// focused window for that app, or no screen to derive a work area
     /// from), which drops the command rows entirely.
-    ///
-    /// `standardRect` is initialized to `.zero` here as a placeholder;
-    /// `AppDelegate` overwrites it post-push with the computed StandardSize
-    /// rect (see `CommandTarget.standardRect`).
     static func gatherTarget(gaps: Int) -> CommandTarget? {
         // `WindowDiscovery.frontmostNonLoFi` reads
         // `NSWorkspace.frontmostApplication`'s AX focused window. Called
@@ -116,8 +87,7 @@ enum WindowCommands {
             title: target.title,
             workArea: workArea,
             currentFrame: target.bounds,
-            gaps: gaps,
-            standardRect: .zero
+            gaps: gaps
         )
     }
 

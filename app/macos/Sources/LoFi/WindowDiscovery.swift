@@ -91,7 +91,7 @@ enum WindowDiscovery {
     // promptly — any single read can return `.cannotComplete`, the AX "the
     // other process didn't answer in time" error. A one-shot chain then
     // collapses to nil, and because `AppDelegate.pushCommands` bails on a nil
-    // target, EVERY window-action command row (Toggle maximize included)
+    // target, EVERY window-action command row (Maximize included)
     // silently vanishes for that summon. Retrying the whole chain turns a
     // transient miss into a brief extra hop instead of a dropped command set.
     // Only `.cannotComplete`-class failures retry; a settled "no focused

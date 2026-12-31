@@ -165,20 +165,13 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     /// summon (frontmost non-LoFi window + its work area + current
     /// frame). `nil` when there is no usable target, in which case
     /// no command rows were pushed and the `"Command"` branch in
-    /// `launchRow` is unreachable — it bails safely anyway. Carries
-    /// the StandardSize fallback rect that `toggleMaximize` uses
-    /// when no previous frame was saved.
+    /// `launchRow` is unreachable — it bails safely anyway.
     ///
     /// **Mutable** because the daemon refreshes it on every
     /// global-hotkey summon — the previously-frontmost window
     /// changes between summons. `AppDelegate.summonPanel` calls
     /// `setCommandTarget(_:)` after pushing the fresh entries.
     private var commandTarget: WindowCommands.CommandTarget?
-    /// Persistent per-window pre-maximize frame store. Held for the
-    /// process lifetime so `toggleMaximize`'s save (on maximize) and
-    /// take (on un-maximize, possibly in a later run) hit the same backing
-    /// store. See `SavedFrameStore`.
-    private let savedFrameStore: SavedFrameStore
     /// Called when the user finishes interacting with the panel — either
     /// because they activated an entry (Enter / click) or dismissed it
     /// (Esc). The daemon's `AppDelegate.dismissPanel` hides the panel
@@ -214,14 +207,12 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         mruStore: MruStore?,
         windowAux: [UInt64: (pid: pid_t, appLabel: String)],
         commandTarget: WindowCommands.CommandTarget?,
-        savedFrameStore: SavedFrameStore,
         onDismiss: @escaping (DismissMode) -> Void
     ) {
         self.entries = entries
         self.mruStore = mruStore
         self.windowAux = windowAux
         self.commandTarget = commandTarget
-        self.savedFrameStore = savedFrameStore
         self.onDismiss = onDismiss
 
         // Non-zero initial size. NSScrollView does NOT auto-resize its
@@ -365,7 +356,7 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         case "right_two_thirds": return "rectangle.righthalf.filled"
         case "standard_size": return "rectangle.inset.filled"
         case "minimize": return "minus.rectangle"
-        case "toggle_maximize": return "arrow.up.left.and.arrow.down.right"
+        case "maximize": return "arrow.up.left.and.arrow.down.right"
         case "toggle_fullscreen": return "arrow.up.left.and.arrow.down.right.rectangle"
         // Move-to-display: directional arrows pointing to a line, the
         // SF Symbol idiom for "send to the next position." Reads
@@ -601,10 +592,9 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     /// call `WindowControl.move` with the precomputed top-left-global rect
     /// from Rust's `compute_geometry_with_gaps`, the target's `gaps`
     /// applied. State-toggle kinds (nil geometry) dispatch by id: minimize
-    /// / toggle fullscreen / toggle maximize / next display / previous
-    /// display. Toggle maximize is the one state kind the gap reaches: it
-    /// fills `target.gappedWorkArea` (all four edges inset) rather than the
-    /// raw work area.
+    /// / toggle fullscreen / next display / previous display. Maximize is
+    /// NOT among them: on macOS it is a one-way resize to the (gapped) work
+    /// area, so it is an ordinary geometry kind handled by the branch above.
     private func runCommand(_ row: Int) {
         guard let commandId = entries.commandId(at: row),
             let target = commandTarget
@@ -635,15 +625,6 @@ final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDeleg
                 pid: target.pid,
                 title: target.title,
                 windowId: target.windowId
-            )
-        case "toggle_maximize":
-            _ = WindowControl.toggleMaximize(
-                pid: target.pid,
-                title: target.title,
-                windowId: target.windowId,
-                workArea: target.gappedWorkArea,
-                fallbackRect: target.standardRect,
-                store: savedFrameStore
             )
         case "next_display":
             _ = WindowControl.moveToDisplay(

@@ -879,6 +879,7 @@ fn command_id_cstr(kind: CommandKind) -> &'static CStr {
         CommandKind::Minimize => c"minimize",
         CommandKind::ToggleMaximize => c"toggle_maximize",
         CommandKind::ToggleFullscreen => c"toggle_fullscreen",
+        CommandKind::Maximize => c"maximize",
         CommandKind::WidthThird => c"width_third",
         CommandKind::WidthHalf => c"width_half",
         CommandKind::WidthTwoThirds => c"width_two_thirds",

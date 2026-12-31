@@ -25,7 +25,7 @@ What it can do:
     - Summon a window to the right of the current window (Niri only)
     - Operations on the most recently focused window:
         - Resize / retile
-        - Toggle maximize
+        - Toggle maximize (Linux) / Maximize (macOS)
         - Toggle full-screen
 - Power management
 - Logout
@@ -36,7 +36,10 @@ different things on a floating desktop and on a scrolling tiler. GNOME and
 macOS get position-and-size commands (`Left half`, `Center third`, `Minimize`,
 …); Niri gets column-width presets and layout toggles (`Width half`,
 `Maximize column`, `Expand column`, `Toggle floating`, `Close window`, …).
-`Toggle maximize` and `Toggle fullscreen` exist everywhere. See
+`Toggle fullscreen` exists everywhere. `Toggle maximize` exists on GNOME and
+Niri; macOS has a one-way `Maximize` instead, because it has no maximized
+state for a toggle to read (see gotcha 19 in
+[app/macos/README.md](app/macos/README.md)). See
 [app/linux/README.md](app/linux/README.md#window-commands-under-niri).
 
 Niri also gets one `Summon window: <title>` row per other open window: it
@@ -341,7 +344,7 @@ a placed window and the edges of the work area, and between two windows placed
 side by side. The rule is that every gap on screen is the same width:
 
 - A window gets the full gap on every work-area edge it would otherwise touch.
-  `Toggle maximize` gets it on all four edges; `Left half` on the top, bottom,
+  `Maximize` gets it on all four edges; `Left half` on the top, bottom,
   and left; `Center two-thirds` on the top and bottom only.
 - Where a left window meets a right window, each gives up half the gap, so
   `Left third` beside `Right two-thirds` (or any left/right pair that adds up)

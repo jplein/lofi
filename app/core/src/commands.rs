@@ -62,9 +62,7 @@ const MAX_GAP: u32 = i32::MAX as u32 / 4;
 /// commands (`Minimize`, `ToggleMaximize`, `ToggleFullscreen`), the
 /// move-to-display commands, and the scrolling-tiler commands. The platform
 /// layer dispatches all of those directly instead — see the match arms below
-/// for why each one has no rectangle to compute. (The macOS maximize applies
-/// the gap to all four edges itself, by insetting the work area it fills; see
-/// `app/macos/Sources/LoFi/WindowCommands.swift`.)
+/// for why each one has no rectangle to compute.
 pub fn compute_geometry_with_gaps(
     kind: CommandKind,
     work_area: &WorkArea,
@@ -184,6 +182,14 @@ fn gapped_geometry(
                 h,
             ))
         }
+        // Fills the work area, so it touches all four edges and gets the
+        // full gap on each.
+        CommandKind::Maximize => Some((
+            work_area.x + gap,
+            top,
+            work_area.width - 2 * gap,
+            full_height,
+        )),
         CommandKind::Minimize | CommandKind::ToggleMaximize | CommandKind::ToggleFullscreen => None,
         // Move-to-display commands depend on multi-display geometry the
         // platform layer holds (set of displays + the target's current
@@ -461,6 +467,27 @@ mod tests {
     }
 
     #[test]
+    fn maximize_fills_the_work_area() {
+        // Unlike ToggleMaximize, Maximize is a plain geometry kind: it is a
+        // one-way resize, so the rectangle is the whole work area.
+        let actual = compute_geometry(CommandKind::Maximize, &WA, ZERO_FRAME);
+        assert_eq!(
+            actual,
+            Some((WA.x, WA.y, WA.width, WA.height)),
+            "Maximize should fill the work area; got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn maximize_gets_the_full_gap_on_all_four_edges() {
+        // x = 100 + 8, y = 50 + 8, w = 1800 - 16, h = 1000 - 16.
+        assert_eq!(
+            compute_geometry_with_gaps(CommandKind::Maximize, &WA, ZERO_FRAME, 8),
+            Some((108, 58, 1784, 984))
+        );
+    }
+
+    #[test]
     fn toggle_fullscreen_returns_none() {
         let actual = compute_geometry(CommandKind::ToggleFullscreen, &WA, ZERO_FRAME);
         assert_eq!(
@@ -519,7 +546,7 @@ mod tests {
     }
 
     /// Every geometry kind, for the gap tests that sweep the whole set.
-    const GEOMETRY_KINDS: [CommandKind; 11] = [
+    const GEOMETRY_KINDS: [CommandKind; 12] = [
         CommandKind::Center,
         CommandKind::CenterThird,
         CommandKind::CenterHalf,
@@ -531,6 +558,7 @@ mod tests {
         CommandKind::RightHalf,
         CommandKind::RightTwoThirds,
         CommandKind::StandardSize,
+        CommandKind::Maximize,
     ];
 
     /// Right edge (exclusive) of a `(x, y, w, h)` rectangle.

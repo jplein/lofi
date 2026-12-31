@@ -2468,14 +2468,16 @@ fn mixed_list_filtered_command_geometry_and_id() {
 
 #[test]
 fn command_id_matches_as_id_for_all_kinds() {
-    // Push all fourteen command kinds in display order and assert each
+    // Push all fifteen command kinds in display order and assert each
     // command_id equals its expected snake_case id. This guards the FFI's
     // command_id_cstr map against drift from CommandKind::as_id: if a new kind
     // is added or an id string changes on one side only, this test fails.
     // (NextDisplay / PreviousDisplay are macOS-only display-order extras that
     // the Swift layer appends conditionally; they are exercised elsewhere.)
+    // `toggle_maximize` and `maximize` never share a list in practice — macOS
+    // pushes `maximize`, Linux `toggle_maximize` — but both ids must map.
     const TARGET_WINDOW_ID: u64 = 100;
-    const ALL_KIND_IDS: [&str; 14] = [
+    const ALL_KIND_IDS: [&str; 15] = [
         "center",
         "center_third",
         "center_half",
@@ -2490,6 +2492,7 @@ fn command_id_matches_as_id_for_all_kinds() {
         "minimize",
         "toggle_maximize",
         "toggle_fullscreen",
+        "maximize",
     ];
 
     // SAFETY: standard FFI lifecycle.
@@ -2505,7 +2508,7 @@ fn command_id_matches_as_id_for_all_kinds() {
         assert_eq!(
             lofi_entries_len(list),
             ALL_KIND_IDS.len(),
-            "all fourteen command kinds should be pushed"
+            "all fifteen command kinds should be pushed"
         );
 
         for (idx, expected_id) in ALL_KIND_IDS.iter().enumerate() {

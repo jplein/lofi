@@ -87,6 +87,21 @@ pub enum CommandKind {
     Minimize,
     ToggleMaximize,
     ToggleFullscreen,
+    /// Resize the target window to fill the work area. macOS only, where it
+    /// takes the place of `ToggleMaximize`.
+    ///
+    /// macOS has no app-independent maximized *state* to toggle: "maximized"
+    /// there is just a window whose frame happens to equal the work area.
+    /// A toggle therefore had to guess the state from geometry, and a wrong
+    /// guess turned a maximize request into a restore to some earlier size.
+    /// A one-way command cannot guess wrong — it always fills the work area,
+    /// and running it on an already-maximized window is a harmless no-op.
+    /// That makes it an ordinary geometry kind (`compute_geometry` returns
+    /// the rectangle), unlike `ToggleMaximize`. GNOME and Niri keep
+    /// `ToggleMaximize`, because their compositors own a real maximized
+    /// state and remember the frame to restore; this kind is omitted from
+    /// their `ALL_KINDS`.
+    Maximize,
     /// Set the target window's column to a third of the working area's width.
     ///
     /// One of five width presets that exist for scrolling tilers (Niri),
@@ -150,6 +165,7 @@ impl CommandKind {
             CommandKind::Minimize => "minimize",
             CommandKind::ToggleMaximize => "toggle_maximize",
             CommandKind::ToggleFullscreen => "toggle_fullscreen",
+            CommandKind::Maximize => "maximize",
             CommandKind::WidthThird => "width_third",
             CommandKind::WidthHalf => "width_half",
             CommandKind::WidthTwoThirds => "width_two_thirds",
@@ -181,6 +197,7 @@ impl CommandKind {
             CommandKind::Minimize => "Minimize",
             CommandKind::ToggleMaximize => "Toggle maximize",
             CommandKind::ToggleFullscreen => "Toggle fullscreen",
+            CommandKind::Maximize => "Maximize",
             CommandKind::WidthThird => "Width third",
             CommandKind::WidthHalf => "Width half",
             CommandKind::WidthTwoThirds => "Width two-thirds",
@@ -212,6 +229,9 @@ impl CommandKind {
             CommandKind::Minimize => "window-minimize-symbolic",
             CommandKind::ToggleMaximize => "window-maximize-symbolic",
             CommandKind::ToggleFullscreen => "view-fullscreen-symbolic",
+            // macOS-only, and the macOS frontend maps ids to SF Symbols
+            // itself; the value is here because the match is exhaustive.
+            CommandKind::Maximize => "window-maximize-symbolic",
             // Width presets reuse the same glyphs as their GNOME
             // geometry counterparts, so a user moving between the two
             // desktops sees the same shape for the same fraction.
@@ -255,6 +275,7 @@ impl CommandKind {
             "minimize" => Some(CommandKind::Minimize),
             "toggle_maximize" => Some(CommandKind::ToggleMaximize),
             "toggle_fullscreen" => Some(CommandKind::ToggleFullscreen),
+            "maximize" => Some(CommandKind::Maximize),
             "width_third" => Some(CommandKind::WidthThird),
             "width_half" => Some(CommandKind::WidthHalf),
             "width_two_thirds" => Some(CommandKind::WidthTwoThirds),
@@ -1159,6 +1180,7 @@ mod tests {
         CommandKind::Minimize,
         CommandKind::ToggleMaximize,
         CommandKind::ToggleFullscreen,
+        CommandKind::Maximize,
         CommandKind::WidthThird,
         CommandKind::WidthHalf,
         CommandKind::WidthTwoThirds,

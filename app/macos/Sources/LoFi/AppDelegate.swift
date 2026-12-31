@@ -65,12 +65,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // stays open between summons. `nil` when `MruStore.init?` failed —
     // LoFi proceeds without MRU ordering in that case.
     private var mruStore: MruStore?
-    // Persistent per-window pre-maximize frame store for the
-    // toggle-maximize command. The save (on maximize) and the take
-    // (on un-maximize) typically span multiple summons of the same
-    // long-running process; UserDefaults is the on-disk backing
-    // store so it also survives a quit/relaunch.
-    private let savedFrameStore = SavedFrameStore()
     // The user's `~/Library/Preferences/LoFi/config.toml`, re-read by
     // every `summonPanel` so an edit takes effect on the next summon
     // rather than the next relaunch (see `Config.swift`). Starts at the
@@ -150,7 +144,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             mruStore: mruStore,
             windowAux: windowAux,
             commandTarget: nil,
-            savedFrameStore: savedFrameStore,
             onDismiss: { [weak self] mode in self?.dismissPanel(mode) }
         )
         self.listController = listController
@@ -389,7 +382,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `CommandKind::as_id` (`app/core/src/lib.rs`); the GNOME
     /// platform's `commands.rs::ALL_KINDS` is the same order minus
     /// `next_display`/`previous_display` (not implemented in the
-    /// GNOME extension yet — they appear only on macOS).
+    /// GNOME extension yet — they appear only on macOS), and with
+    /// `toggle_maximize` where this list has `maximize`: macOS has no
+    /// maximized state to toggle, so its command is a one-way resize
+    /// (README gotcha 19).
     private static let commandIdsAlwaysAvailable = [
         "center",
         "center_third",
@@ -403,7 +399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         "right_two_thirds",
         "standard_size",
         "minimize",
-        "toggle_maximize",
+        "maximize",
         "toggle_fullscreen",
     ]
 
@@ -438,16 +434,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// so the command rows simply don't appear — GNOME parity. The
     /// multi-display ids are appended only when ≥ 2 displays are
     /// attached.
-    ///
-    /// After the push, fill `target.standardRect` by scanning the pushed
-    /// rows for the `standard_size` command and reading its computed
-    /// geometry. This single-sources the StandardSize restore rect from
-    /// Rust's `compute_geometry` (so the 2/3 math isn't duplicated in
-    /// Swift); `toggleMaximize` uses it only as the no-saved-frame
-    /// fallback. The scan is BY ID (not a fixed index) and happens before
-    /// any filter so it's robust to ordering.
     private func pushCommands() {
-        guard var target = WindowCommands.gatherTarget(gaps: config.gaps) else { return }
+        guard let target = WindowCommands.gatherTarget(gaps: config.gaps) else { return }
 
         var ids = Self.commandIdsAlwaysAvailable
         if NSScreen.screens.count >= 2 {
@@ -466,21 +454,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 frameW: Int32(target.currentFrame.width.rounded()),
                 frameH: Int32(target.currentFrame.height.rounded())
             )
-        }
-
-        // Scan by id (no filter is active yet, so the filtered index space
-        // equals the push order) for the standard_size command's computed
-        // rect. Used as the toggle-maximize fallback.
-        for row in 0..<entries.count where entries.commandId(at: row) == "standard_size" {
-            if let geo = entries.commandGeometry(at: row, gaps: target.gaps) {
-                target.standardRect = CGRect(
-                    x: CGFloat(geo.x),
-                    y: CGFloat(geo.y),
-                    width: CGFloat(geo.w),
-                    height: CGFloat(geo.h)
-                )
-            }
-            break
         }
 
         commandTarget = target

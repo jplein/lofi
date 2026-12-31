@@ -2,11 +2,12 @@
 //
 // This is the macOS analog of GNOME's Mutter `MoveResizeWindow` /
 // `Minimize` / `Maximize` / `MakeFullscreen` calls: it moves, resizes,
-// minimizes, and toggles the fullscreen/maximize state of a *specific*
-// window owned by another process. The geometry kinds
-// (center/halves/two-thirds/standard) all funnel through `move`; the
-// three state kinds (`minimize`, `toggleFullscreen`, `toggleMaximize`)
-// have dedicated entry points because they have no precomputed rectangle.
+// minimizes, and toggles the fullscreen state of a *specific* window
+// owned by another process. The geometry kinds
+// (center/halves/two-thirds/standard/maximize) all funnel through `move`;
+// the two state kinds (`minimize`, `toggleFullscreen`) and the
+// move-to-display kinds have dedicated entry points because they have no
+// precomputed rectangle.
 //
 // Coordinate system
 // -----------------
@@ -25,7 +26,7 @@
 // ------------------------
 // AX silently ignores geometry changes on a window that is fullscreen
 // (and, in practice, on a "zoomed"/green-button-maximized window), so
-// `move` and `toggleMaximize` clear `"AXFullScreen"` *before* setting
+// `move` clears `"AXFullScreen"` *before* setting
 // position/size. There is no public "is zoomed" attribute, so we rely on
 // the explicit position+size set to de-zoom in practice — the same shape
 // GNOME's MoveResizeWindow takes (it unmaximizes/unfullscreens first).
@@ -71,17 +72,6 @@ private let axUIElementGetWindow: AXUIElementGetWindowFunc? = {
     guard let sym = dlsym(rtldDefault, "_AXUIElementGetWindow") else { return nil }
     return unsafeBitCast(sym, to: AXUIElementGetWindowFunc.self)
 }()
-
-/// Tolerance, in points, used by `toggleMaximize` to decide whether a
-/// window already "fills" its work area. AX-reported geometry can be off
-/// from the requested rect by a point or two (window-server rounding,
-/// title-bar insets), so an exact `==` comparison would never register a
-/// maximized window as filled. 2pt is generous enough to absorb that
-/// noise without false-positiving a window that is genuinely a little
-/// smaller than the work area. `5` would already trip the `mnd`-style
-/// "magic number" threshold elsewhere; this small a constant is kept
-/// named purely so the toggle's intent reads clearly.
-private let kMaximizeFillTolerance: CGFloat = 2
 
 /// Shared AX-window lookup. `WindowControl` (move/resize/state) finds the
 /// command target's window through it; `WindowDiscovery` and the window
@@ -279,77 +269,6 @@ enum WindowControl {
         return err == .success
     }
 
-    /// TRUE TOGGLE of the maximize state, with previous-size restore.
-    ///
-    /// GNOME uses Mutter `maximize()`/`unmaximize()`, and Mutter
-    /// remembers the pre-maximize frame so un-maximize restores the exact
-    /// previous size. macOS AX gives us neither an app-independent
-    /// maximize nor a saved frame, and LoFi is a short-lived process that
-    /// quits after each activation — so we persist the previous frame
-    /// ourselves (`SavedFrameStore`, UserDefaults-backed) to deliver the
-    /// same faithful toggle. The divergence from GNOME is *only* in
-    /// mechanism (we store the frame; Mutter does); the user-visible
-    /// behavior matches.
-    ///
-    /// The discriminator is geometry, NOT "does a saved frame exist":
-    /// the window "fills" the work area iff all four edges are within
-    /// `kMaximizeFillTolerance` of `workArea`.
-    ///   - NOT filling -> **maximize**: save the current frame (so the
-    ///     next toggle can restore it), then resize to `workArea`.
-    ///   - filling -> **un-maximize**: restore to the saved previous
-    ///     frame (read-and-removed from the store), or `fallbackRect`
-    ///     (the StandardSize rect, single-sourced from Rust's
-    ///     `compute_geometry`) when no frame was ever saved — e.g. the
-    ///     window was already maximized before LoFi first saw it.
-    ///
-    /// Choosing geometry as the discriminator means a window the user
-    /// manually shrinks after a LoFi-maximize is no longer "filling", so
-    /// the next press re-maximizes it (overwriting the saved frame) — the
-    /// intuitive result.
-    ///
-    /// `workArea` is whatever the caller wants "maximized" to mean. The
-    /// command dispatch passes `CommandTarget.gappedWorkArea` — the work
-    /// area inset by the user's `gaps` on all four edges — so with a gap
-    /// configured a maximized window floats one gap in from every edge,
-    /// and the fill test compares against that same inset rect.
-    ///
-    /// All rects are top-left global. Returns `false` if the window can't
-    /// be found or the AX reads/sets fail.
-    static func toggleMaximize(
-        pid: pid_t,
-        title: String,
-        windowId: UInt64,
-        workArea: CGRect,
-        fallbackRect: CGRect,
-        store: SavedFrameStore
-    ) -> Bool {
-        guard
-            let window = AXWindowFinder.find(
-                pid: pid,
-                windowId: CGWindowID(windowId),
-                title: title
-            ),
-            let currentFrame = readFrame(window)
-        else {
-            return false
-        }
-
-        clearFullscreen(window)
-        disableEnhancedUI(pid: pid)
-        if framesFill(currentFrame, workArea) {
-            // Un-maximize: restore the saved previous frame, falling back
-            // to the StandardSize rect when none was saved.
-            let restore = store.take(windowId: windowId) ?? fallbackRect
-            return setFrame(window, origin: restore.origin, size: restore.size)
-        } else {
-            // Maximize: remember where the window was (overwriting any
-            // prior saved frame — we track the size right before the most
-            // recent maximize), then fill the work area.
-            store.save(windowId: windowId, frame: currentFrame)
-            return setFrame(window, origin: workArea.origin, size: workArea.size)
-        }
-    }
-
     /// Move the target window to the next or previous display (with
     /// wrap-around), preserving the window's offset from the work-area
     /// origin and its size. Size and position are both clamped to fit
@@ -537,8 +456,7 @@ enum WindowControl {
 
     /// Read a window's current top-left-global frame via AX. Returns `nil`
     /// if either the position or size read fails (or unwraps wrong). Used
-    /// by `toggleMaximize` to decide fill state and to capture the
-    /// pre-maximize frame.
+    /// by `moveToDisplay` to carry the window's size and offset across.
     private static func readFrame(_ window: AXUIElement) -> CGRect? {
         var posValue: CFTypeRef?
         let posErr = AXUIElementCopyAttributeValue(
@@ -597,15 +515,5 @@ enum WindowControl {
             "AXFullScreen" as CFString,
             false as CFTypeRef
         )
-    }
-
-    /// True iff `frame` approximately fills `workArea` — every edge within
-    /// `kMaximizeFillTolerance` points. The maximize/un-maximize
-    /// discriminator (see `toggleMaximize`).
-    private static func framesFill(_ frame: CGRect, _ workArea: CGRect) -> Bool {
-        abs(frame.minX - workArea.minX) <= kMaximizeFillTolerance
-            && abs(frame.minY - workArea.minY) <= kMaximizeFillTolerance
-            && abs(frame.maxX - workArea.maxX) <= kMaximizeFillTolerance
-            && abs(frame.maxY - workArea.maxY) <= kMaximizeFillTolerance
     }
 }

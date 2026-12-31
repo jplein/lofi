@@ -379,7 +379,7 @@ final class EntryList {
     /// (points, from `config.toml`) applied by Rust's
     /// `compute_geometry_with_gaps`. Returns the tuple only for *geometry*
     /// command kinds; returns `nil` for state-toggle kinds (minimize /
-    /// toggle_maximize / toggle_fullscreen), non-Command entries,
+    /// toggle_fullscreen), the move-to-display kinds, non-Command entries,
     /// out-of-bounds indices, or a null list. A `nil` here means "dispatch
     /// by `commandId(at:)` instead" — the state-toggle commands have no
     /// rectangle.

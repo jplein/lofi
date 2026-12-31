@@ -124,7 +124,7 @@ impl Backend for GnomeBackend {
                     windows::move_resize_window(id, x, y, w, h);
                 }
             }
-            // macOS-only (`NextDisplay` / `PreviousDisplay`) and Niri-only
+            // macOS-only (`Maximize`, `NextDisplay` / `PreviousDisplay`) and Niri-only
             // kinds. Neither appears in this backend's gathered set, so
             // reaching them would mean a gather/dispatch mismatch — log it
             // rather than failing silently.

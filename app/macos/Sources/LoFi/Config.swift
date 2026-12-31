@@ -38,8 +38,7 @@ struct Config {
     /// and the work-area edges, and between two side-by-side windows, in
     /// points. `0` tiles edge to edge. Carried on
     /// `WindowCommands.CommandTarget` and applied by Rust's
-    /// `compute_geometry_with_gaps` (and, for maximize, by
-    /// `CommandTarget.gappedWorkArea`).
+    /// `compute_geometry_with_gaps`.
     let gaps: Int
 
     /// What an absent file means. Kept in step with
